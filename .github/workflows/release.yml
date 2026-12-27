@@ -45,10 +45,12 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Announce Release on Bluesky & Discord
+        env:
+          WEBHOOK_SECRET: ${{ secrets.RELEASE_WEBHOOK_SECRET }}
         run: |
           curl -k -X POST https://webhook.dcron.in/webhook \
             -H "Content-Type: application/json" \
-            -H "x-webhook-secret: ezp5-yend-wmfx-yyjv" \
+            -H "x-webhook-secret: ${WEBHOOK_SECRET}" \
             -d '{
               "repository": { "name": "${{ github.event.repository.name }}" },
               "action": "published",
