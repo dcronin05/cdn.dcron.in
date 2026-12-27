@@ -168,14 +168,13 @@ if (STORAGE_DRIVER === 's3') {
       minioClient.removeObject(bucketName, targetRelativePath, callback);
     },
 
-    getFile: function(targetRelativePath, callback) {
-      minioClient.statObject(bucketName, targetRelativePath, (statErr, stat) => {
-        if (statErr) return callback(statErr);
-        minioClient.getObject(bucketName, targetRelativePath, (err, dataStream) => {
-          if (err) return callback(err);
-          callback(null, dataStream, stat);
-        });
-      });
+    statFile: function(targetRelativePath, callback) {
+      minioClient.statObject(bucketName, targetRelativePath, callback);
+    },
+
+    // `end` is the last byte wanted, itself included.
+    readFile: function(targetRelativePath, start, end, callback) {
+      minioClient.getPartialObject(bucketName, targetRelativePath, start, end - start + 1, callback);
     }
   };
 
@@ -267,18 +266,20 @@ if (STORAGE_DRIVER === 's3') {
       }
     },
 
-    getFile: function(targetRelativePath, callback) {
+    statFile: function(targetRelativePath, callback) {
       const targetPath = path.resolve(STORAGE_DIR, targetRelativePath);
       if (!targetPath.startsWith(`${STORAGE_DIR}${path.sep}`)) {
         return callback(new Error('Invalid target path traversal.'));
       }
-      fs.stat(targetPath, (statErr, stat) => {
-        if (statErr || !stat.isFile()) return callback(statErr || new Error('Not a file.'));
-        callback(null, fs.createReadStream(targetPath), {
-          size: stat.size,
-          metaData: { 'content-type': 'application/octet-stream' }
-        });
+      fs.stat(targetPath, (err, stat) => {
+        if (err || !stat.isFile()) return callback(err || new Error('Not a file.'));
+        callback(null, { size: stat.size });
       });
+    },
+
+    // Only called after statFile accepted the same path.
+    readFile: function(targetRelativePath, start, end, callback) {
+      callback(null, fs.createReadStream(path.resolve(STORAGE_DIR, targetRelativePath), { start, end }));
     }
   };
 }
@@ -567,25 +568,66 @@ function validObjectPath(filePath) {
     filePath.split('/').every(segment => segment && segment !== '.' && segment !== '..' && !segment.includes('\0'));
 }
 
+// What a browser may open. The type comes from the file's ending, never from the
+// upload or from the content. HTML and everything not listed here can only be
+// downloaded: this address also serves the admin page, which keeps its password in
+// the browser, and a page opened from here could read it.
+const TEXT = 'text/plain; charset=utf-8';
+const OPEN_TYPES = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif', heic: 'image/heic', bmp: 'image/bmp', ico: 'image/x-icon', tiff: 'image/tiff', tif: 'image/tiff',
+  svg: 'image/svg+xml',
+  pdf: 'application/pdf',
+  mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm',
+  mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav', ogg: 'audio/ogg', opus: 'audio/ogg', flac: 'audio/flac',
+  txt: TEXT, md: TEXT, csv: TEXT, log: TEXT, json: TEXT, yml: TEXT, yaml: TEXT, toml: TEXT, ini: TEXT
+};
+
+/** The wanted bytes, null for the whole file, or false if there are none like that. */
+function readRange(header, size) {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header || '');
+  // Several ranges at once are allowed to be answered with the whole file.
+  if (!match || (!match[1] && !match[2])) return null;
+  const start = match[1] ? Number(match[1]) : Math.max(0, size - Number(match[2]));
+  const end = match[1] && match[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
+  return start <= end && start < size ? { start, end } : false;
+}
+
 // Public delivery always flows through this application.  The S3 service can
 // therefore remain private and does not need an anonymous bucket policy.
 app.get('/*', (req, res) => {
   const objectPath = req.params[0];
   if (!validObjectPath(objectPath)) return res.sendStatus(404);
 
-  storage.getFile(objectPath, (err, dataStream, stat) => {
-    if (err) return res.sendStatus(404);
+  storage.statFile(objectPath, (statErr, stat) => {
+    if (statErr) return res.sendStatus(404);
 
-    const contentType = stat.metaData && (stat.metaData['content-type'] || stat.metaData['Content-Type']);
-    if (contentType) res.type(contentType);
-    if (stat.size !== undefined) res.set('Content-Length', String(stat.size));
+    const fileName = objectPath.split('/').pop();
+    const extension = (/\.([^.]+)$/.exec(fileName) || [])[1];
+    const openType = extension && Object.hasOwn(OPEN_TYPES, extension.toLowerCase()) ? OPEN_TYPES[extension.toLowerCase()] : null;
+    const range = readRange(req.headers.range, stat.size);
+
+    res.set('Content-Type', openType || 'application/octet-stream');
+    if (!openType || req.query.download !== undefined) res.attachment(fileName).set('Content-Type', openType || 'application/octet-stream');
+    // A few old pictures have no ending, and browsers have to guess those to show them.
+    if (extension) res.set('X-Content-Type-Options', 'nosniff');
+    // An SVG opened by itself is a document and could run a script.
+    if (openType === OPEN_TYPES.svg) res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; sandbox");
+    res.set('Accept-Ranges', 'bytes');
     res.set('Cache-Control', 'public, max-age=2592000, immutable');
 
-    dataStream.on('error', () => {
-      if (!res.headersSent) res.sendStatus(500);
-      else res.destroy();
+    if (range === false) return res.status(416).set('Content-Range', `bytes */${stat.size}`).set('Cache-Control', 'no-store').end();
+    const { start, end } = range || { start: 0, end: stat.size - 1 };
+    if (range) res.status(206).set('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+    res.set('Content-Length', String(end - start + 1));
+    if (req.method === 'HEAD' || stat.size === 0) return res.end();
+
+    storage.readFile(objectPath, start, end, (readErr, dataStream) => {
+      if (readErr) return res.destroy();
+      dataStream.on('error', () => res.destroy());
+      // A player that jumps ahead leaves; stop reading for it.
+      res.on('close', () => dataStream.destroy());
+      dataStream.pipe(res);
     });
-    dataStream.pipe(res);
   });
 });
 

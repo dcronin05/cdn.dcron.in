@@ -69,3 +69,11 @@ The server caches the storage metadata catalog for 30 seconds by default so pagi
   "success": true
 }
 ```
+
+### Get a File
+`GET /<path>`
+
+- **Type**: chosen by the file's ending. Pictures, PDF, video and audio get their own type; text, Markdown, CSV, JSON, YAML and logs are sent as plain text. An SVG is sent with a policy that stops scripts.
+- **Download only**: HTML, and every ending that isn't in `OPEN_TYPES` in `server.js`. This address also serves the admin page, so a file must never be able to run as a page here. The type the uploader claims is ignored.
+- **`?download=1`**: downloads a file that would otherwise open.
+- **Parts**: `Range: bytes=…` gives `206` with that part, so players can jump ahead. A part outside the file gives `416`.
